@@ -298,6 +298,48 @@ def transform_sf_into_required_layout(*args, **kwargs):
     )
 
 
+def fp8_mqa_logits_torch(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    clean_logits: bool,
+) -> torch.Tensor:
+    """Pure-PyTorch fallback for fp8_mqa_logits.
+
+    Computes FP8 MQA importance logits without DeepGEMM.  Used on
+    architectures where DeepGEMM is unavailable (e.g. Ampere/sm80).
+
+    The formula per output element is:
+        logits[m, n] = k_scales[n]
+                       * sum_h( weights[m,h] * dot(q_fp8[m,h], k_fp8[n]) )
+    where dot() operates on raw FP8 integer values cast to float32.
+    The query scale is already folded into `weights` by the caller.
+    """
+    k_fp8, k_scales = kv  # [N, D] fp8, [N] float32
+    M, H, D = q.shape
+    N = k_fp8.shape[0]
+
+    q_f32 = q.to(torch.float32)   # [M, H, D]
+    k_f32 = k_fp8.to(torch.float32)  # [N, D]
+
+    # [M*H, D] @ [D, N] → [M, H, N]
+    qk = (q_f32.reshape(M * H, D) @ k_f32.T).reshape(M, H, N)
+
+    # Weighted sum over heads, then scale by per-token k_scale
+    logits = (qk * weights.unsqueeze(-1)).sum(dim=1)  # [M, N]
+    logits = logits * k_scales.unsqueeze(0)            # [M, N]
+
+    # Mask positions outside [cu_seqlen_ks, cu_seqlen_ke)
+    n_idx = torch.arange(N, device=q.device, dtype=torch.int32).unsqueeze(0)
+    mask = (n_idx < cu_seqlen_ks.unsqueeze(1)) | (n_idx >= cu_seqlen_ke.unsqueeze(1))
+    if clean_logits:
+        logits = logits.masked_fill(mask, float("-inf"))
+
+    return logits
+
+
 def fp8_mqa_logits(
     q: torch.Tensor,
     kv: tuple[torch.Tensor, torch.Tensor],
@@ -326,7 +368,13 @@ def fp8_mqa_logits(
     """
     _lazy_init()
     if _fp8_mqa_logits_impl is None:
-        return _missing()
+        logger.debug_once(
+            "DeepGEMM fp8_mqa_logits unavailable, using PyTorch fallback "
+            "(expected on non-Hopper/Blackwell GPUs such as Ampere/sm80)."
+        )
+        return fp8_mqa_logits_torch(
+            q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits
+        )
     return _fp8_mqa_logits_impl(
         q, kv, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=clean_logits
     )
@@ -351,6 +399,68 @@ def get_paged_mqa_logits_metadata(
     if _get_paged_mqa_logits_metadata_impl is None:
         return _missing()
     return _get_paged_mqa_logits_metadata_impl(context_lens, block_size, num_sms)
+
+
+def fp8_paged_mqa_logits_torch(
+    q_fp8: torch.Tensor,
+    kv_cache_fp8: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    schedule_metadata: torch.Tensor,
+    max_model_len: int,
+    clean_logits: bool,
+) -> torch.Tensor:
+    """Pure-PyTorch fallback for fp8_paged_mqa_logits.
+
+    Computes FP8 paged MQA importance logits without DeepGEMM.  Used on
+    architectures where DeepGEMM is unavailable (e.g. Ampere/sm80).
+
+    KV-cache layout per token: first D bytes are float8_e4m3fn values,
+    last 4 bytes are the float32 dequant scale (one scale per quant block,
+    which equals the full head_dim for the indexer's quant_block_size=128).
+
+    The `schedule_metadata` argument is ignored in this fallback.
+    """
+    # kv_cache_fp8: [num_blocks, block_size, 1, D+4] uint8
+    kv = kv_cache_fp8.squeeze(-2)  # [num_blocks, block_size, D+4] uint8
+    num_blocks, block_size, d_plus_4 = kv.shape
+    D = d_plus_4 - 4  # head_dim (128 for GLM-5 / DeepSeek-V3)
+
+    k_fp8_all = kv[..., :D].view(torch.float8_e4m3fn)   # [num_blocks, block_size, D]
+    k_scale_all = kv[..., D:].view(torch.float32).squeeze(-1)  # [num_blocks, block_size]
+
+    B, next_n, H, _ = q_fp8.shape
+    q_f32 = q_fp8.to(torch.float32)  # [B, next_n, H, D]
+
+    fill_val = float("-inf") if clean_logits else 0.0
+    logits = torch.full(
+        (B * next_n, max_model_len), fill_val, dtype=torch.float32, device=q_fp8.device
+    )
+
+    for b in range(B):
+        ctx_len = int(context_lens[b].item())
+        if ctx_len == 0:
+            continue
+
+        n_blks = cdiv(ctx_len, block_size)
+        phys = block_tables[b, :n_blks]  # [n_blks]
+
+        # Gather and dequantize K: [ctx_len, D]
+        k_f32_b = (
+            k_fp8_all[phys].to(torch.float32).reshape(-1, D)[:ctx_len]
+        )
+        k_scale_b = k_scale_all[phys].reshape(-1)[:ctx_len]  # [ctx_len]
+
+        q_b = q_f32[b]  # [next_n, H, D]
+        # [next_n, H, ctx_len]
+        qk_b = torch.einsum("nhd,cd->nhc", q_b, k_f32_b)
+        w_b = weights[b * next_n : (b + 1) * next_n]  # [next_n, H]
+        # sum over heads then apply per-token k_scale
+        logits_b = (qk_b * w_b.unsqueeze(-1)).sum(1) * k_scale_b.unsqueeze(0)
+        logits[b * next_n : (b + 1) * next_n, :ctx_len] = logits_b
+
+    return logits
 
 
 def fp8_paged_mqa_logits(
@@ -387,7 +497,21 @@ def fp8_paged_mqa_logits(
     """
     _lazy_init()
     if _fp8_paged_mqa_logits_impl is None:
-        return _missing()
+        logger.debug_once(
+            "DeepGEMM fp8_paged_mqa_logits unavailable, using PyTorch "
+            "fallback (expected on non-Hopper/Blackwell GPUs such as "
+            "Ampere/sm80)."
+        )
+        return fp8_paged_mqa_logits_torch(
+            q_fp8,
+            kv_cache_fp8,
+            weights,
+            context_lens,
+            block_tables,
+            schedule_metadata,
+            max_model_len,
+            clean_logits,
+        )
     return _fp8_paged_mqa_logits_impl(
         q_fp8,
         kv_cache_fp8,
@@ -485,7 +609,9 @@ __all__ = [
     "m_grouped_fp8_gemm_nt_contiguous",
     "fp8_m_grouped_gemm_nt_masked",
     "fp8_mqa_logits",
+    "fp8_mqa_logits_torch",
     "fp8_paged_mqa_logits",
+    "fp8_paged_mqa_logits_torch",
     "get_paged_mqa_logits_metadata",
     "per_block_cast_to_fp8",
     "is_deep_gemm_e8m0_used",
